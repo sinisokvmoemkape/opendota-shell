@@ -22,6 +22,7 @@ python3 opendota.py mains <account_id>
 python3 opendota.py m <account_id>
 python3 opendota.py match <match_id>
 python3 opendota.py meta
+python3 opendota.py doctor
 ```
 
 `account_id` — 32-битный Steam ID.

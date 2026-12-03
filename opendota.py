@@ -130,6 +130,8 @@ def get_json(path: str, params: dict[str, str] | None = None):
             raise OpenDotaError("Запись не найдена. Проверьте ID и публичность профиля.") from error
         if error.code == 429:
             raise OpenDotaError("OpenDota ограничил частоту запросов. Попробуйте позже.") from error
+        if error.code == 403:
+            raise OpenDotaError("OpenDota вернул HTTP 403: запрос заблокирован. Проверьте сеть или ограничения доступа по IP.") from error
         raise OpenDotaError(f"OpenDota вернул HTTP {error.code}.") from error
     except urllib.error.URLError as error:
         raise OpenDotaError(f"Не удалось подключиться к OpenDota: {error.reason}") from error
@@ -330,8 +332,10 @@ def stratz_graphql(query: str, variables: dict | None = None) -> dict:
         with urllib.request.urlopen(request, timeout=30) as response:
             result = json.load(response)
     except urllib.error.HTTPError as error:
-        if error.code in (401, 403):
-            raise OpenDotaError("STRATZ отклонил запрос. Проверьте токен и доступ к API.") from error
+        if error.code == 401:
+            raise OpenDotaError("STRATZ отклонил токен (HTTP 401). Проверьте или замените его через setup.") from error
+        if error.code == 403:
+            raise OpenDotaError("STRATZ вернул HTTP 403. Возможна блокировка токена или IP/сети.") from error
         if error.code == 429:
             raise OpenDotaError("STRATZ ограничил частоту запросов. Попробуйте позже.") from error
         raise OpenDotaError(f"STRATZ вернул HTTP {error.code}.") from error
@@ -427,9 +431,39 @@ def show_player_stratz(account_id: int, limit: int, use_color: bool) -> None:
 def show_player(account_id: int, limit: int, use_color: bool) -> None:
     try:
         show_player_stratz(account_id, limit, use_color)
-    except OpenDotaError as error:
-        print(f"STRATZ недоступен ({error}); переключаюсь на OpenDota.", file=sys.stderr)
-        show_player_opendota(account_id, limit, use_color)
+    except OpenDotaError as stratz_error:
+        print(f"STRATZ недоступен ({stratz_error}); переключаюсь на OpenDota.", file=sys.stderr)
+        try:
+            show_player_opendota(account_id, limit, use_color)
+        except OpenDotaError as opendota_error:
+            raise OpenDotaError(f"STRATZ: {stratz_error} OpenDota: {opendota_error}") from opendota_error
+
+
+def show_main_detector_opendota(account_id: int, use_color: bool) -> None:
+    performance = get_json(f"players/{account_id}/heroes")
+    names = get_hero_names()
+    candidates = []
+    seen = set()
+    for hero in performance:
+        hero_id = int(hero.get("hero_id") or 0)
+        games = int(hero.get("games") or 0)
+        wins = int(hero.get("win") or 0)
+        if hero_id and games > 0:
+            candidates.append((games, wins, hero_id))
+            seen.add(hero_id)
+    candidates.sort(key=lambda item: (-item[0], -(item[1] / item[0]), item[2]))
+    rows = [[str(i), hero_name(hero_id, names), f"{games:,}".replace(",", " "),
+             f"{wins * 100 / games:.1f}%"]
+            for i, (games, wins, hero_id) in enumerate(candidates[:5], 1)]
+    if len(rows) < 5:
+        missing = sorted(((name, hero_id) for hero_id, name in names.items() if hero_id not in seen))
+        for name, _hero_id in missing[:5 - len(rows)]:
+            rows.append([str(len(rows) + 1), name, "0", "—"])
+    while len(rows) < 5:
+        rows.append([str(len(rows) + 1), "Недостаточно данных", "0", "—"])
+    print(color(f"\n  ★ Мейн детектор · OpenDota · {account_id}", "1;33", use_color))
+    print("  Топ-5 героев по матчам; резервные строки отмечены нулём.\n")
+    print_table(["#", "Герой", "Матчи", "Винрейт"], rows[:5], use_color)
 
 
 def show_main_detector(account_id: int, use_color: bool) -> None:
@@ -444,43 +478,46 @@ def show_main_detector(account_id: int, use_color: bool) -> None:
       }
     }
     """
-    data = stratz_graphql(query, {"accountId": account_id})
-    player = data.get("player")
-    constants = data.get("constants") or {}
-    if not player:
-        raise OpenDotaError("STRATZ не нашёл профиль игрока.")
-    names = {int(hero["id"]): hero["displayName"] for hero in constants.get("heroes", [])}
-    performance = player.get("heroesPerformance") or []
-    candidates = []
-    seen = set()
-    for hero in performance:
-        hero_id = int(hero.get("heroId") or 0)
-        games = int(hero.get("matchCount") or 0)
-        wins = int(hero.get("winCount") or 0)
-        if hero_id and games > 0:
-            candidates.append((games, wins, hero_id))
-            seen.add(hero_id)
-    candidates.sort(key=lambda item: (-item[0], -(item[1] / item[0]), item[2]))
-    rows = []
-    for index, (games, wins, hero_id) in enumerate(candidates[:5], 1):
-        rows.append([str(index), names.get(hero_id, f"ID {hero_id}"), f"{games:,}".replace(",", " "),
-                     f"{wins * 100 / games:.1f}%"])
+    try:
+        data = stratz_graphql(query, {"accountId": account_id})
+        player = data.get("player")
+        constants = data.get("constants") or {}
+        if not player:
+            raise OpenDotaError("STRATZ не нашёл профиль игрока.")
+        names = {int(hero["id"]): hero["displayName"] for hero in constants.get("heroes", [])}
+        performance = player.get("heroesPerformance") or []
+        candidates = []
+        seen = set()
+        for hero in performance:
+            hero_id = int(hero.get("heroId") or 0)
+            games = int(hero.get("matchCount") or 0)
+            wins = int(hero.get("winCount") or 0)
+            if hero_id and games > 0:
+                candidates.append((games, wins, hero_id))
+                seen.add(hero_id)
+        candidates.sort(key=lambda item: (-item[0], -(item[1] / item[0]), item[2]))
+        rows = [[str(i), names.get(hero_id, f"ID {hero_id}"), f"{games:,}".replace(",", " "),
+                 f"{wins * 100 / games:.1f}%"]
+                for i, (games, wins, hero_id) in enumerate(candidates[:5], 1)]
+        if len(rows) < 5:
+            missing = sorted((name, hero_id) for hero_id, name in names.items() if hero_id not in seen)
+            for name, _hero_id in missing[:5 - len(rows)]:
+                rows.append([str(len(rows) + 1), name, "0", "—"])
+        while len(rows) < 5:
+            rows.append([str(len(rows) + 1), "Недостаточно данных", "0", "—"])
 
-    # Keep a fixed five-slot display even if STRATZ has less than five hero records.
-    if len(rows) < 5:
-        missing_heroes = sorted(
-            ((name, hero_id) for hero_id, name in names.items() if hero_id not in seen),
-            key=lambda item: item[0],
-        )
-        for name, _hero_id in missing_heroes[:5 - len(rows)]:
-            rows.append([str(len(rows) + 1), name, "0", "—"])
-
-    player_name = (player.get("steamAccount") or {}).get("name") or f"Игрок {account_id}"
-    print(color(f"\n  ★ Мейн детектор · {player_name}", "1;33", use_color))
-    print("  Топ-5 героев по числу игр · винрейт рассчитан по победам STRATZ.\n")
-    print_table(["#", "Герой", "Матчи", "Винрейт"], rows, use_color)
-    if not candidates:
-        print("\n  По этому профилю пока нет статистики героев.")
+        player_name = (player.get("steamAccount") or {}).get("name") or f"Игрок {account_id}"
+        print(color(f"\n  ★ Мейн детектор · {player_name}", "1;33", use_color))
+        print("  Топ-5 героев по числу игр · винрейт рассчитан по победам STRATZ.\n")
+        print_table(["#", "Герой", "Матчи", "Винрейт"], rows[:5], use_color)
+        if not candidates:
+            print("\n  По этому профилю пока нет статистики героев.")
+    except OpenDotaError as stratz_error:
+        print(f"STRATZ недоступен ({stratz_error}); переключаюсь на OpenDota.", file=sys.stderr)
+        try:
+            show_main_detector_opendota(account_id, use_color)
+        except OpenDotaError as opendota_error:
+            raise OpenDotaError(f"STRATZ: {stratz_error} OpenDota: {opendota_error}") from opendota_error
 
 
 def show_match_stratz(match_id: int, use_color: bool) -> None:
@@ -526,9 +563,12 @@ def show_match_stratz(match_id: int, use_color: bool) -> None:
 def show_match(match_id: int, use_color: bool) -> None:
     try:
         show_match_stratz(match_id, use_color)
-    except OpenDotaError as error:
-        print(f"STRATZ недоступен ({error}); переключаюсь на OpenDota.", file=sys.stderr)
-        show_match_opendota(match_id, use_color)
+    except OpenDotaError as stratz_error:
+        print(f"STRATZ недоступен ({stratz_error}); переключаюсь на OpenDota.", file=sys.stderr)
+        try:
+            show_match_opendota(match_id, use_color)
+        except OpenDotaError as opendota_error:
+            raise OpenDotaError(f"STRATZ: {stratz_error} OpenDota: {opendota_error}") from opendota_error
 
 
 def get_stratz_position_stats(position: int, hero_ids: list[int]) -> dict[int, list[int]]:
@@ -603,7 +643,10 @@ def show_meta(use_color: bool) -> None:
     except OpenDotaError as error:
         print(f"\n  STRATZ недоступен ({error}); показываю общую мету OpenDota.", file=sys.stderr)
         print("  Запасной источник не фильтрует героев по позиции или MMR.")
-        stats = get_json("heroStats")
+        try:
+            stats = get_json("heroStats")
+        except OpenDotaError as opendota_error:
+            raise OpenDotaError(f"STRATZ: {error} OpenDota: {opendota_error}") from opendota_error
         names = get_hero_names()
         ranked = []
         for hero in stats:
@@ -615,6 +658,30 @@ def show_meta(use_color: bool) -> None:
         rows = [[str(i), hero_name(hero_id, names), f"{rate * 100:.1f}%", f"{games:,}".replace(",", " ")]
                 for i, (rate, games, hero_id) in enumerate(ranked[:10], 1)]
         print_table(["#", "Герой", "Винрейт", "Матчи"], rows, use_color)
+
+
+def diagnose_apis(use_color: bool) -> bool:
+    checks = [
+        ("STRATZ", lambda: stratz_graphql("query { constants { heroes { id } } }")),
+        ("OpenDota", lambda: get_json("health")),
+        ("OpenDota · данные", lambda: get_json("heroes")),
+        ("Steam · текущий патч", get_current_patch),
+    ]
+    print(color("\n  Проверка API", "1;36", use_color))
+    all_ok = True
+    for label, check in checks:
+        try:
+            result = check()
+            if label == "STRATZ" and not (result.get("constants") or {}).get("heroes"):
+                raise OpenDotaError("API ответил, но список героев пустой.")
+            if label == "OpenDota · данные" and not result:
+                raise OpenDotaError("API ответил, но данные пустые.")
+            detail = f" · {result[0]}" if label == "Steam · текущий патч" else ""
+            print(f"  {color('✓', '32', use_color)} {label}: доступен{detail}")
+        except OpenDotaError as error:
+            all_ok = False
+            print(f"  {color('✗', '31', use_color)} {label}: {error}")
+    return all_ok
 
 
 def input_number(prompt: str, minimum: int, maximum: int, default: int | None = None) -> int:
@@ -695,6 +762,7 @@ def print_shell_menu(use_color: bool) -> None:
     line("  2  Подробности матча")
     line("  3  Мета по позициям")
     line("  4  Настройка API токенов")
+    line("  5  Проверка подключения к API")
     line("  0  Выход")
     print("  ╰" + "─" * width + "╯")
     print(f"  {stratz_status}")
@@ -711,10 +779,10 @@ def interactive_shell(use_color: bool) -> int:
                 try:
                     choice = int(raw_choice)
                 except ValueError:
-                    print("  Выберите пункт 0–4 или нажмите m.")
+                    print("  Выберите пункт 0–5 или нажмите m.")
                     continue
-                if not 0 <= choice <= 4:
-                    print("  Выберите пункт 0–4 или нажмите m.")
+                if not 0 <= choice <= 5:
+                    print("  Выберите пункт 0–5 или нажмите m.")
                     continue
             if choice == 0:
                 print("\n  До встречи!\n")
@@ -733,6 +801,8 @@ def interactive_shell(use_color: bool) -> int:
                 show_meta(use_color)
             elif choice == 4:
                 configure_tokens(use_color)
+            elif choice == 5:
+                diagnose_apis(use_color)
         except (KeyboardInterrupt, EOFError):
             print("\n\n  Выход из opendota/shell.\n")
             return 0
@@ -756,6 +826,7 @@ def main() -> int:
     match_parser.add_argument("match_id", type=int)
     subparsers.add_parser("meta", help="выбор позиции и топ героев по винрейту")
     subparsers.add_parser("setup", help="настроить API токены")
+    subparsers.add_parser("doctor", help="проверить STRATZ, OpenDota и Steam")
     parser.add_argument("--no-color", action="store_true", help="отключить цвета")
     args = parser.parse_args()
     if args.command == "player" and not 1 <= args.limit <= 20:
@@ -766,6 +837,8 @@ def main() -> int:
             return interactive_shell(use_color)
         if args.command == "setup":
             configure_tokens(use_color)
+        elif args.command == "doctor":
+            return 0 if diagnose_apis(use_color) else 1
         elif args.command == "player":
             show_player(args.account_id, args.limit, use_color)
         elif args.command in ("mains", "m"):
