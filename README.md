@@ -8,7 +8,7 @@
 python3 opendota.py
 ```
 
-Откроется меню с профилем игрока, матчем, метой и настройкой API токенов. Токены можно настроить отдельно:
+Откроется меню. Нажмите `m`, чтобы запустить «Мейн детектор»: он показывает пять героев игрока по числу матчей и винрейт.
 
 ```bash
 python3 opendota.py setup
@@ -18,6 +18,8 @@ python3 opendota.py setup
 
 ```bash
 python3 opendota.py player <account_id> [--limit 5]
+python3 opendota.py mains <account_id>
+python3 opendota.py m <account_id>
 python3 opendota.py match <match_id>
 python3 opendota.py meta
 ```
