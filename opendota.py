@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import html
+import io
 import getpass
 import json
 import os
@@ -13,19 +15,19 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
+from contextlib import redirect_stdout
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 API_BASE = "https://api.opendota.com/api"
 STRATZ_API = "https://api.stratz.com/graphql"
+D2PT_HOME_URL = "https://dota2protracker.com/"
 HERO_NAMES: dict[int, str] | None = None
-META_MIN_MATCHES = 100
-STRATZ_POSITIONS = {
-    1: "POSITION_1",
-    2: "POSITION_2",
-    3: "POSITION_3",
-    4: "POSITION_4",
-    5: "POSITION_5",
-}
+HERO_ASSETS: dict[int, str] | None = None
+RANK_NAMES = {0: "Unranked", 1: "Herald", 2: "Guardian", 3: "Crusader",
+              4: "Archon", 5: "Legend", 6: "Ancient", 7: "Divine", 8: "Immortal"}
+D2PT_POSITIONS = {1: "pos 1", 2: "pos 2", 3: "pos 3", 4: "pos 4", 5: "pos 5"}
 STRATZ_MODE_LABELS = {
     "ALL_PICK_RANKED": "Ranked All Pick",
     "ALL_PICK": "All Pick",
@@ -143,13 +145,20 @@ def color(text: str, code: str, enabled: bool) -> str:
     return f"\033[{code}m{text}\033[0m" if enabled else text
 
 
-def print_table(headers: list[str], rows: list[list[str]], use_color: bool) -> None:
+def print_table(headers: list[str], rows: list[list[str]], use_color: bool,
+                emphasis_columns: set[int] | None = None) -> None:
     widths = [max(len(headers[i]), *(len(row[i]) for row in rows)) for i in range(len(headers))]
     line = "─┼─".join("─" * width for width in widths)
     print("  " + " │ ".join(color(headers[i].ljust(widths[i]), "1;36", use_color) for i in range(len(headers))))
     print("  " + line)
     for row in rows:
-        print("  " + " │ ".join(row[i].ljust(widths[i]) for i in range(len(headers))))
+        cells = []
+        for i in range(len(headers)):
+            value = row[i].ljust(widths[i])
+            if emphasis_columns and i in emphasis_columns:
+                value = color(value, "1;37", use_color)
+            cells.append(value)
+        print("  " + " │ ".join(cells))
 
 
 def format_date(timestamp: int | None) -> str:
@@ -175,6 +184,67 @@ def hero_name(hero_id: int | None, names: dict[int, str]) -> str:
     return names.get(hero_id, f"ID {hero_id}" if hero_id is not None else "—")
 
 
+def hero_icon_path(hero_id: int) -> str:
+    global HERO_ASSETS
+    try:
+        if HERO_ASSETS is None:
+            root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+            HERO_ASSETS = {}
+            for hero in get_json("heroes"):
+                path = os.path.join(root, f"{hero.get('name', '')}_png.png")
+                if hero.get("id") and os.path.isfile(path):
+                    HERO_ASSETS[int(hero["id"])] = path
+        return HERO_ASSETS.get(hero_id, "")
+    except (OpenDotaError, TypeError, ValueError):
+        pass
+    return ""
+
+
+def build_frequent_heroes(performance: list[dict], names: dict[int, str],
+                      hero_key: str, games_key: str, wins_key: str) -> list[dict]:
+    candidates = []
+    for hero in performance:
+        hero_id = int(hero.get(hero_key) or 0)
+        games = int(hero.get(games_key) or 0)
+        wins = int(hero.get(wins_key) or 0)
+        if hero_id and games > 0:
+            candidates.append((games, wins, hero_id))
+    candidates.sort(key=lambda item: (-item[0], -(item[1] / item[0]), item[2]))
+    result = [{"name": hero_name(hero_id, names), "heroId": hero_id,
+               "icon": hero_icon_path(hero_id), "games": games, "wins": wins,
+               "winrate": round(wins * 100 / games, 1)}
+              for games, wins, hero_id in candidates[:5]]
+    result.extend({"name": "Недостаточно данных", "heroId": None, "icon": "",
+                   "games": 0, "wins": 0, "winrate": 0} for _ in range(5 - len(result)))
+    return result
+
+
+def print_profile_heroes(heroes: list[dict], use_color: bool) -> None:
+    print(color("\n  Частые герои · топ-5 по числу матчей", "1;36", use_color))
+    rows = []
+    for index, hero in enumerate(heroes, 1):
+        rate = float(hero.get("winrate") or 0)
+        marker = color(" ⚠ ОПАСЕН", "1;31", use_color) if rate > 52 else ""
+        rows.append([str(index), hero["name"], f"{hero.get('games', 0):,}".replace(",", " "),
+                     f"{rate:.1f}%{marker}"])
+    print_table(["#", "Герой", "Матчи", "Винрейт"], rows, use_color)
+
+
+def rank_info(rank_tier: int | str | None) -> tuple[str, str]:
+    try:
+        value = int(rank_tier or 0)
+    except (TypeError, ValueError):
+        value = 0
+    medal = value // 10 if value >= 10 else value
+    label = RANK_NAMES.get(medal, "Ранг не определён")
+    stars = value % 10 if value >= 10 else 0
+    if stars and medal not in (0, 8):
+        label += f" · {stars} звёзд"
+    asset = "rank8inactive_psd.png" if medal == 8 else f"rank{medal}_psd.png"
+    icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "ranks", asset)
+    return label, icon if os.path.isfile(icon) else ""
+
+
 def game_mode_name(mode: str | int | None, stratz: bool = True) -> str:
     if mode is None:
         return "—"
@@ -188,23 +258,18 @@ def game_mode_name(mode: str | int | None, stratz: bool = True) -> str:
     return OPENDOTA_MODE_LABELS.get(value, f"Режим {value}")
 
 
-def show_player_opendota(account_id: int, limit: int, use_color: bool) -> None:
+def show_player_opendota(account_id: int, limit: int, use_color: bool) -> dict:
     player = get_json(f"players/{account_id}")
     profile = player.get("profile") or {}
     name = profile.get("personaname") or f"Игрок {account_id}"
     mmr = player.get("mmr_estimate") or {}
     rank = player.get("rank_tier")
-    rank_names = {
-        1: "Herald", 2: "Guardian", 3: "Crusader", 4: "Archon",
-        5: "Legend", 6: "Ancient", 7: "Divine", 8: "Immortal",
-    }
+    rank_display, rank_icon = rank_info(rank)
     print()
     print("  ╭─ " + color(name, "1;35", use_color))
     print(f"  │ Steam account ID: {account_id}")
     if rank:
-        medal = rank_names.get(rank // 10, "Неизвестный ранг")
-        stars = rank % 10
-        print(f"  │ Ранг: {medal}" + (f" · {stars} звёзд" if stars else ""))
+        print(f"  │ Ранг: {rank_display}")
     if mmr.get("estimate"):
         print(f"  │ Примерный MMR: {mmr['estimate']:,}".replace(",", " "))
     if profile.get("country_code"):
@@ -226,6 +291,10 @@ def show_player_opendota(account_id: int, limit: int, use_color: bool) -> None:
         print(f"  │ Матчи: {total:,}".replace(",", " ") +
               f" · Победы: {wins:,}".replace(",", " ") +
               f" · Поражения: {losses:,}".replace(",", " ") + f" · Винрейт: {rate:.1f}%")
+    names = get_hero_names()
+    performance = get_json(f"players/{account_id}/heroes")
+    frequent_heroes = build_frequent_heroes(performance, names, "hero_id", "games", "win")
+    print_profile_heroes(frequent_heroes, use_color)
     print("  ╰" + "─" * 58)
 
     matches = get_json(f"players/{account_id}/recentMatches", {"limit": str(limit)})
@@ -234,8 +303,11 @@ def show_player_opendota(account_id: int, limit: int, use_color: bool) -> None:
         print("  У OpenDota нет публичных недавних матчей этого игрока.")
         print("  Возможно, в Dota 2 отключена общедоступная история матчей.")
         print("  Проверьте: Настройки → Социальные → Общедоступная история матчей.")
-        return
-    names = get_hero_names()
+        return {"type": "player", "name": name, "profile": {"account_id": account_id,
+                "rank": rank_display, "rank_icon": rank_icon, "mmr": mmr.get("estimate"), "country": profile.get("country_code")},
+                "stats": {"matches": total, "wins": wins, "losses": losses,
+                          "winrate": round(wins * 100 / total, 1) if total else 0},
+                "frequent_heroes": frequent_heroes, "matches": [], "private": True}
     rows = []
     for match in matches:
         won = bool(match.get("radiant_win")) == (match.get("player_slot", 0) < 128)
@@ -253,29 +325,67 @@ def show_player_opendota(account_id: int, limit: int, use_color: bool) -> None:
     print("\n  Последние матчи · история доступна")
     print_table(["Match ID", "Герой", "Режим", "K/D/A", "Время", "Результат", "Дата"], rows, use_color)
     print("\n  Подсказка: python opendota.py match <match_id> — подробности матча")
+    return {"type": "player", "name": name,
+        "profile": {"account_id": account_id, "rank": rank_display, "rank_icon": rank_icon, "mmr": mmr.get("estimate"),
+                    "country": profile.get("country_code"), "url": profile.get("profileurl")},
+        "stats": {"matches": total, "wins": wins, "losses": losses,
+                  "winrate": round(wins * 100 / total, 1) if total else 0},
+        "frequent_heroes": frequent_heroes, "matches": [{
+        "id": m.get("match_id"), "hero": hero_name(m.get("hero_id"), names),
+        "heroId": m.get("hero_id"), "icon": hero_icon_path(int(m.get("hero_id") or 0)),
+        "mode": game_mode_name(m.get("game_mode"), stratz=False),
+        "kda": f"{m.get('kills', 0)}/{m.get('deaths', 0)}/{m.get('assists', 0)}",
+        "duration": f"{int(m.get('duration') or 0) // 60}:{int(m.get('duration') or 0) % 60:02d}",
+        "won": bool(m.get("radiant_win")) == (m.get("player_slot", 0) < 128),
+        "date": format_date(m.get("start_time"))} for m in matches]}
 
 
-def show_match_opendota(match_id: int, use_color: bool) -> None:
+def print_match_overview(match: dict, use_color: bool) -> None:
+    winner = match["winner"]
+    radiant_won = winner == "Radiant"
+    print("\n  ╭" + "─" * 76 + "╮")
+    print(f"  │  МАТЧ #{match['id']}".ljust(79) + "│")
+    print(f"  │  {match.get('mode', 'Режим не определён')} · {match.get('date', '—')} · {match.get('duration', '—')}".ljust(79) + "│")
+    print("  ├" + "─" * 76 + "┤")
+    radiant_label = color("RADIANT", "1;32" if radiant_won else "90", use_color)
+    dire_label = color("DIRE", "1;31" if not radiant_won else "90", use_color)
+    print(f"  │  {radiant_label}  {match.get('score', '—')}  {dire_label}   ·   Победа: {winner}".ljust(79) + "│")
+    print("  ╰" + "─" * 76 + "╯")
+    players = match.get("players", [])
+    for team in ("Radiant", "Dire"):
+        won = team == winner
+        team_title = color(f"\n  {'ПОБЕДА' if won else 'ПОРАЖЕНИЕ'} · {team}",
+                           "1;32" if won else "1;31", use_color)
+        print(team_title)
+        rows = [[p.get("name", "Аноним"), p.get("rank", "—"), p.get("hero", "—"),
+                 p.get("position", "—"), p.get("kda", "—"), str(p.get("gpm", "—")), str(p.get("xpm", "—"))]
+                for p in players if p.get("team") == team]
+        if rows:
+            print_table(["Игрок", "Ранг", "Герой", "Позиция", "K/D/A", "GPM", "XPM"], rows,
+                        use_color, emphasis_columns={4, 5, 6})
+
+
+def show_match_opendota(match_id: int, use_color: bool) -> dict:
     match = get_json(f"matches/{match_id}")
     duration = int(match.get("duration") or 0)
     radiant_won = match.get("radiant_win")
     winner = "Radiant" if radiant_won else "Dire"
-    print(color(f"\n  Матч {match_id}", "1;35", use_color))
-    print(f"  Победитель: {color(winner, '32' if radiant_won else '31', use_color)}")
-    print(f"  Длительность: {duration // 60}:{duration % 60:02d} · {format_date(match.get('start_time'))}")
-    print(f"  Счёт: Radiant {match.get('radiant_score', '—')} : {match.get('dire_score', '—')} Dire")
-    players = match.get("players") or []
     names = get_hero_names()
-    rows = []
-    for p in players:
-        slot = p.get("player_slot", 0)
-        team = "Radiant" if slot < 128 else "Dire"
-        name = p.get("personaname") or (f"Игрок {p['account_id']}" if p.get("account_id") else "Аноним")
-        rows.append([team, name[:24], hero_name(p.get("hero_id"), names),
-                     f"{p.get('kills', 0)}/{p.get('deaths', 0)}/{p.get('assists', 0)}",
-                     str(p.get("gold_per_min", "—")), str(p.get("xp_per_min", "—"))])
-    if rows:
-        print_table(["Команда", "Игрок", "Герой", "K/D/A", "GPM", "XPM"], rows, use_color)
+    players = match.get("players") or []
+    result = {"type": "match", "id": match_id, "winner": winner,
+            "date": format_date(match.get("start_time")), "duration": f"{duration // 60}:{duration % 60:02d}",
+            "mode": game_mode_name(match.get("game_mode"), stratz=False),
+            "score": f"{match.get('radiant_score', '—')} : {match.get('dire_score', '—')}",
+            "players": [{"team": "Radiant" if p.get("player_slot", 0) < 128 else "Dire",
+                "name": p.get("personaname") or (f"Игрок {p['account_id']}" if p.get("account_id") else "Аноним"),
+                "rank": rank_info(p.get("rank_tier"))[0], "rank_icon": rank_info(p.get("rank_tier"))[1],
+                "position": "—", "hero": hero_name(p.get("hero_id"), names), "heroId": p.get("hero_id"),
+                "icon": hero_icon_path(int(p.get("hero_id") or 0)),
+                "kda": f"{p.get('kills',0)}/{p.get('deaths',0)}/{p.get('assists',0)}",
+                "gpm": p.get("gold_per_min", "—"), "xpm": p.get("xp_per_min", "—")}
+                for p in players]}
+    print_match_overview(result, use_color)
+    return result
 
 
 def get_current_patch() -> tuple[str, str]:
@@ -357,7 +467,7 @@ def get_stratz_heroes() -> dict[int, str]:
     return {int(hero["id"]): hero["displayName"] for hero in heroes}
 
 
-def show_player_stratz(account_id: int, limit: int, use_color: bool) -> None:
+def show_player_stratz(account_id: int, limit: int, use_color: bool) -> dict:
     query = """
     query($accountId:Long!, $take:Int!) {
       player(steamAccountId:$accountId) {
@@ -367,6 +477,7 @@ def show_player_stratz(account_id: int, limit: int, use_color: bool) -> None:
         steamAccount {
           id name seasonRank seasonLeaderboardRank countryCode profileUri isStratzPublic
         }
+        heroesPerformance(request:{take:10000},take:200) { heroId matchCount winCount }
         matches(request:{take:$take}) {
           id didRadiantWin durationSeconds startDateTime gameMode
           players(steamAccountId:$accountId) {
@@ -383,14 +494,11 @@ def show_player_stratz(account_id: int, limit: int, use_color: bool) -> None:
     profile = player.get("steamAccount") or {}
     name = profile.get("name") or f"Игрок {account_id}"
     rank = profile.get("seasonRank")
+    rank_label, rank_icon = rank_info(rank)
     print(color(f"\n  {name}", "1;35", use_color))
     print(f"  Steam account ID: {account_id}")
-    rank_names = {1: "Herald", 2: "Guardian", 3: "Crusader", 4: "Archon",
-                  5: "Legend", 6: "Ancient", 7: "Divine", 8: "Immortal"}
     if rank:
-        medal = rank_names.get(int(rank) // 10, "Ранг не определён")
-        stars = int(rank) % 10
-        print(f"  Ранг: {medal}" + (f" · {stars} звёзд" if stars else ""))
+        print(f"  Ранг: {rank_label}")
     if profile.get("seasonLeaderboardRank"):
         print(f"  Место в таблице лидеров: #{profile['seasonLeaderboardRank']}")
     if profile.get("countryCode"):
@@ -399,9 +507,16 @@ def show_player_stratz(account_id: int, limit: int, use_color: bool) -> None:
         print(f"  Профиль: {profile['profileUri']}")
     total, wins = int(player.get("matchCount") or 0), int(player.get("winCount") or 0)
     if total:
-        print(f"  Матчи: {total:,} · Победы: {wins:,} · Винрейт: {wins * 100 / total:.1f}%".replace(",", " "))
+        losses = max(0, total - wins)
+        summary = (f"  Матчи: {total:,} · Победы: {wins:,} · Поражения: {losses:,} · "
+                   f"Винрейт: {wins * 100 / total:.1f}%").replace(",", " ")
+        print(summary)
 
     names = get_stratz_heroes()
+    frequent_heroes = build_frequent_heroes(player.get("heroesPerformance") or [], names,
+                                            "heroId", "matchCount", "winCount")
+    print_profile_heroes(frequent_heroes, use_color)
+    losses = max(0, total - wins)
     matches = player.get("matches") or []
     rows = []
     for match in matches:
@@ -426,107 +541,41 @@ def show_player_stratz(account_id: int, limit: int, use_color: bool) -> None:
         print("  Проверьте: Настройки → Социальные → Общедоступная история матчей.")
     else:
         print("\n  STRATZ пока не вернул недавние матчи.")
+    return {"type": "player", "name": name,
+        "profile": {"account_id": account_id, "rank": rank_label, "rank_icon": rank_icon,
+                    "leaderboard": profile.get("seasonLeaderboardRank"),
+                    "country": profile.get("countryCode"), "url": profile.get("profileUri")},
+        "stats": {"matches": total, "wins": wins, "losses": losses,
+                  "winrate": round(wins * 100 / total, 1) if total else 0},
+        "frequent_heroes": frequent_heroes,
+        "private": not bool(matches) and (not profile.get("isStratzPublic") or not total), "matches": [{
+        "id": m.get("id"), "hero": hero_name(s.get("heroId"), names),
+        "heroId": s.get("heroId"), "icon": hero_icon_path(int(s.get("heroId") or 0)),
+        "mode": game_mode_name(m.get("gameMode")),
+        "kda": f"{s.get('kills', 0)}/{s.get('deaths', 0)}/{s.get('assists', 0)}",
+        "duration": f"{int(m.get('durationSeconds') or 0) // 60}:{int(m.get('durationSeconds') or 0) % 60:02d}",
+        "won": bool(s.get("isVictory")), "date": format_date(m.get("startDateTime"))}
+        for m in matches if (s := ((m.get("players") or [{}])[0]))]}
 
 
-def show_player(account_id: int, limit: int, use_color: bool) -> None:
+def show_player(account_id: int, limit: int, use_color: bool) -> dict:
     try:
-        show_player_stratz(account_id, limit, use_color)
+        return show_player_stratz(account_id, limit, use_color)
     except OpenDotaError as stratz_error:
         print(f"STRATZ недоступен ({stratz_error}); переключаюсь на OpenDota.", file=sys.stderr)
         try:
-            show_player_opendota(account_id, limit, use_color)
+            return show_player_opendota(account_id, limit, use_color)
         except OpenDotaError as opendota_error:
             raise OpenDotaError(f"STRATZ: {stratz_error} OpenDota: {opendota_error}") from opendota_error
 
 
-def show_main_detector_opendota(account_id: int, use_color: bool) -> None:
-    performance = get_json(f"players/{account_id}/heroes")
-    names = get_hero_names()
-    candidates = []
-    seen = set()
-    for hero in performance:
-        hero_id = int(hero.get("hero_id") or 0)
-        games = int(hero.get("games") or 0)
-        wins = int(hero.get("win") or 0)
-        if hero_id and games > 0:
-            candidates.append((games, wins, hero_id))
-            seen.add(hero_id)
-    candidates.sort(key=lambda item: (-item[0], -(item[1] / item[0]), item[2]))
-    rows = [[str(i), hero_name(hero_id, names), f"{games:,}".replace(",", " "),
-             f"{wins * 100 / games:.1f}%"]
-            for i, (games, wins, hero_id) in enumerate(candidates[:5], 1)]
-    if len(rows) < 5:
-        missing = sorted(((name, hero_id) for hero_id, name in names.items() if hero_id not in seen))
-        for name, _hero_id in missing[:5 - len(rows)]:
-            rows.append([str(len(rows) + 1), name, "0", "—"])
-    while len(rows) < 5:
-        rows.append([str(len(rows) + 1), "Недостаточно данных", "0", "—"])
-    print(color(f"\n  ★ Мейн детектор · OpenDota · {account_id}", "1;33", use_color))
-    print("  Топ-5 героев по матчам; резервные строки отмечены нулём.\n")
-    print_table(["#", "Герой", "Матчи", "Винрейт"], rows[:5], use_color)
-
-
-def show_main_detector(account_id: int, use_color: bool) -> None:
-    query = """
-    query($accountId:Long!) {
-      constants { heroes { id displayName } }
-      player(steamAccountId:$accountId) {
-        steamAccount { name }
-        heroesPerformance(request:{take:10000},take:200) {
-          heroId matchCount winCount
-        }
-      }
-    }
-    """
-    try:
-        data = stratz_graphql(query, {"accountId": account_id})
-        player = data.get("player")
-        constants = data.get("constants") or {}
-        if not player:
-            raise OpenDotaError("STRATZ не нашёл профиль игрока.")
-        names = {int(hero["id"]): hero["displayName"] for hero in constants.get("heroes", [])}
-        performance = player.get("heroesPerformance") or []
-        candidates = []
-        seen = set()
-        for hero in performance:
-            hero_id = int(hero.get("heroId") or 0)
-            games = int(hero.get("matchCount") or 0)
-            wins = int(hero.get("winCount") or 0)
-            if hero_id and games > 0:
-                candidates.append((games, wins, hero_id))
-                seen.add(hero_id)
-        candidates.sort(key=lambda item: (-item[0], -(item[1] / item[0]), item[2]))
-        rows = [[str(i), names.get(hero_id, f"ID {hero_id}"), f"{games:,}".replace(",", " "),
-                 f"{wins * 100 / games:.1f}%"]
-                for i, (games, wins, hero_id) in enumerate(candidates[:5], 1)]
-        if len(rows) < 5:
-            missing = sorted((name, hero_id) for hero_id, name in names.items() if hero_id not in seen)
-            for name, _hero_id in missing[:5 - len(rows)]:
-                rows.append([str(len(rows) + 1), name, "0", "—"])
-        while len(rows) < 5:
-            rows.append([str(len(rows) + 1), "Недостаточно данных", "0", "—"])
-
-        player_name = (player.get("steamAccount") or {}).get("name") or f"Игрок {account_id}"
-        print(color(f"\n  ★ Мейн детектор · {player_name}", "1;33", use_color))
-        print("  Топ-5 героев по числу игр · винрейт рассчитан по победам STRATZ.\n")
-        print_table(["#", "Герой", "Матчи", "Винрейт"], rows[:5], use_color)
-        if not candidates:
-            print("\n  По этому профилю пока нет статистики героев.")
-    except OpenDotaError as stratz_error:
-        print(f"STRATZ недоступен ({stratz_error}); переключаюсь на OpenDota.", file=sys.stderr)
-        try:
-            show_main_detector_opendota(account_id, use_color)
-        except OpenDotaError as opendota_error:
-            raise OpenDotaError(f"STRATZ: {stratz_error} OpenDota: {opendota_error}") from opendota_error
-
-
-def show_match_stratz(match_id: int, use_color: bool) -> None:
+def show_match_stratz(match_id: int, use_color: bool) -> dict:
     query = """
     query($id:Long!) {
       match(id:$id) {
-        id didRadiantWin durationSeconds startDateTime radiantKills direKills
+      id didRadiantWin durationSeconds startDateTime radiantKills direKills gameMode
         players {
-          playerSlot steamAccount { id name } heroId position kills deaths assists
+          playerSlot steamAccount { id name seasonRank } heroId position kills deaths assists
           goldPerMinute experiencePerMinute isVictory
         }
       }
@@ -539,130 +588,147 @@ def show_match_stratz(match_id: int, use_color: bool) -> None:
     duration = int(match.get("durationSeconds") or 0)
     radiant_won = bool(match.get("didRadiantWin"))
     winner = "Radiant" if radiant_won else "Dire"
-    print(color(f"\n  Матч {match_id}", "1;35", use_color))
-    print(f"  Победитель: {color(winner, '32' if radiant_won else '31', use_color)}")
-    print(f"  Длительность: {duration // 60}:{duration % 60:02d} · {format_date(match.get('startDateTime'))}")
     def score(value):
         return sum(value) if isinstance(value, list) else value if value is not None else "—"
-    print(f"  Счёт: Radiant {score(match.get('radiantKills'))} : {score(match.get('direKills'))} Dire")
     names = get_stratz_heroes()
-    rows = []
-    for player in match.get("players") or []:
-        slot = int(player.get("playerSlot") or 0)
-        team = "Radiant" if slot < 128 else "Dire"
-        account = player.get("steamAccount") or {}
-        player_name = account.get("name") or (f"Игрок {account['id']}" if account.get("id") else "Аноним")
-        position = str(player.get("position") or "").replace("POSITION_", "Pos ") or "—"
-        rows.append([team, player_name[:24], position, hero_name(player.get("heroId"), names),
-                     f"{player.get('kills', 0)}/{player.get('deaths', 0)}/{player.get('assists', 0)}",
-                     str(player.get("goldPerMinute", "—")), str(player.get("experiencePerMinute", "—"))])
-    if rows:
-        print_table(["Команда", "Игрок", "Позиция", "Герой", "K/D/A", "GPM", "XPM"], rows, use_color)
+    result = {"type": "match", "id": match_id, "winner": winner,
+        "date": format_date(match.get("startDateTime")), "duration": f"{duration // 60}:{duration % 60:02d}",
+        "mode": game_mode_name(match.get("gameMode")),
+        "score": f"{score(match.get('radiantKills'))} : {score(match.get('direKills'))}",
+        "players": [{"team": "Radiant" if int(p.get("playerSlot") or 0) < 128 else "Dire",
+            "name": (p.get("steamAccount") or {}).get("name") or "Аноним",
+            "rank": rank_info((p.get("steamAccount") or {}).get("seasonRank"))[0],
+            "rank_icon": rank_info((p.get("steamAccount") or {}).get("seasonRank"))[1],
+            "position": str(p.get("position") or "").replace("POSITION_", "Pos ") or "—",
+            "hero": hero_name(p.get("heroId"), names), "heroId": p.get("heroId"),
+            "icon": hero_icon_path(int(p.get("heroId") or 0)),
+            "kda": f"{p.get('kills',0)}/{p.get('deaths',0)}/{p.get('assists',0)}",
+            "gpm": p.get("goldPerMinute", "—"), "xpm": p.get("experiencePerMinute", "—")}
+            for p in match.get("players") or []]}
+    print_match_overview(result, use_color)
+    return result
 
 
-def show_match(match_id: int, use_color: bool) -> None:
+def show_match(match_id: int, use_color: bool) -> dict:
     try:
-        show_match_stratz(match_id, use_color)
+        return show_match_stratz(match_id, use_color)
     except OpenDotaError as stratz_error:
         print(f"STRATZ недоступен ({stratz_error}); переключаюсь на OpenDota.", file=sys.stderr)
         try:
-            show_match_opendota(match_id, use_color)
+            return show_match_opendota(match_id, use_color)
         except OpenDotaError as opendota_error:
             raise OpenDotaError(f"STRATZ: {stratz_error} OpenDota: {opendota_error}") from opendota_error
 
 
-def get_stratz_position_stats(position: int, hero_ids: list[int]) -> dict[int, list[int]]:
-    query = """
-    query($heroes:[Short!], $pos:[MatchPlayerPositionType!], $br:[RankBracket!]) {
-      heroStats {
-        winWeek(heroIds:$heroes, positionIds:$pos, bracketIds:$br, take:200) {
-          heroId
-          matchCount
-          winCount
-        }
-      }
-    }
-    """
-    data = stratz_graphql(query, {
-        "heroes": hero_ids,
-        "pos": [STRATZ_POSITIONS[position]],
-        "br": ["IMMORTAL"],
-    })
-    rows = (data.get("heroStats") or {}).get("winWeek") or []
-    return {
-        int(row["heroId"]): [int(row.get("matchCount") or 0), int(row.get("winCount") or 0)]
-        for row in rows
-    }
-
-
-def display_position(position: int, stats: dict[int, list[int]], names: dict[int, str], use_color: bool) -> None:
-    ranked = [(wins / games, games, hero_id) for hero_id, (games, wins) in stats.items()
-              if games >= META_MIN_MATCHES]
-    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    title = "Все позиции" if position == 0 else f"Позиция {position}"
-    print(color(f"\n  Топ-10 по винрейту · {title} · Immortal", "1;35", use_color))
-    rows = []
-    for number, (win_rate, games, hero_id) in enumerate(ranked[:10], 1):
-        rows.append([str(number), hero_name(hero_id, names), f"{win_rate * 100:.1f}%", str(games)])
-    if rows:
-        print(f"  Минимум {META_MIN_MATCHES} игр на героя в выборке.\n")
-        print_table(["#", "Герой", "Винрейт", "Матчи"], rows, use_color)
-    else:
-        print(f"  Недостаточно данных. В выборке нужно минимум {META_MIN_MATCHES} игр на героя.")
-
-
-def show_meta(use_color: bool) -> None:
+def get_d2pt_home_meta() -> dict:
+    """Parse the five role cards shown in Dota2ProTracker's homepage meta panel."""
+    request = urllib.request.Request(
+        D2PT_HOME_URL,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; opendota-shell/1.0)",
+                 "Accept": "text/html", "Cache-Control": "no-cache"},
+    )
     try:
-        patch_name, date_label = get_current_patch()
-        patch_label = f"{patch_name} · {date_label}"
-    except OpenDotaError:
-        patch_label = "патч временно недоступен"
-    print(color(f"\n  Мета STRATZ · {patch_label}", "1;35", use_color))
-    print("\n  Выберите позицию:")
-    print("    1 — керри   2 — мид   3 — оффлейн   4 — семи-саппорт   5 — полный саппорт")
-    print("    0 — все позиции")
-    while True:
-        try:
-            selection = int(input("\n  Введите номер (0–5): ").strip())
-        except ValueError:
-            print("  Введите цифру от 0 до 5.")
+        with urllib.request.urlopen(request, timeout=25) as response:
+            page = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as error:
+        raise OpenDotaError(f"Dota2ProTracker вернул HTTP {error.code}.") from error
+    except (urllib.error.URLError, TimeoutError) as error:
+        raise OpenDotaError("Не удалось открыть главную страницу Dota2ProTracker.") from error
+
+    title_match = re.search(r"<title>(.*?)</title>", page, re.I | re.S)
+    patch_match = re.search(r"\b(\d+\.\d+[a-z]?)\b", html.unescape(title_match.group(1)) if title_match else "", re.I)
+    if not patch_match:
+        patch_match = re.search(r"Current Patch.{0,300}?\b(\d+\.\d+[a-z]?)\b", page, re.I | re.S)
+    if not patch_match:
+        raise OpenDotaError("Не удалось определить текущий патч на главной Dota2ProTracker.")
+
+    role_starts = list(re.finditer(r'<(?:div|section)\b[^>]*data-meta-simple-role="([^"]+)"[^>]*>', page, re.I))
+    positions = {}
+    for index, role_match in enumerate(role_starts):
+        role = html.unescape(role_match.group(1)).strip().lower()
+        position = next((number for number, role_name in D2PT_POSITIONS.items() if role_name == role), None)
+        if position is None:
             continue
-        if 0 <= selection <= 5:
-            break
-        print("  Номер должен быть от 0 до 5.")
+        end = role_starts[index + 1].start() if index + 1 < len(role_starts) else len(page)
+        role_html = page[role_match.start():end]
+        heroes = []
+        rows = re.finditer(r'<a\b[^>]*data-meta-hero-row="(\d+)"[^>]*>.*?</a>', role_html, re.I | re.S)
+        for row_match in rows:
+            row = row_match.group(0)
+            hero_id = int(row_match.group(1))
+            image_match = re.search(r'<img\b[^>]*alt="([^"]+)"[^>]*>', row, re.I | re.S)
+            if not image_match:
+                continue
+            name = html.unescape(image_match.group(1))
+            stats_match = re.search(r'<div\b[^>]*data-meta-overall-stats[^>]*>(.*?)</div>', row, re.I | re.S)
+            stats_text = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", stats_match.group(1))).split()) if stats_match else ""
+            compact = re.search(r"([\d.]+K?)\s+·\s+([\d.]+)%", stats_text, re.I)
+            if not compact:
+                continue
+            game_label, winrate = compact.groups()
+            games = int(float(game_label[:-1]) * 1000) if game_label.upper().endswith("K") else int(game_label)
+            tier_score_match = re.search(r'aria-label="([SABCDF]) tier, D2PT Rating (\d+) out of 100"', row, re.I)
+            tier = tier_score_match.group(1).upper() if tier_score_match else "—"
+            rating = int(tier_score_match.group(2)) if tier_score_match else None
+            rank_match = re.search(r'text-amber-300">(\d+)</span>', row, re.I)
+            rank = int(rank_match.group(1)) if rank_match else len(heroes) + 1
+            heroes.append({
+                "position": position, "rank": rank, "name": name, "heroId": hero_id,
+                "icon": hero_icon_path(hero_id), "games": games, "games_display": game_label,
+                "winrate": float(winrate), "tier": tier, "rating": rating,
+            })
+            if len(heroes) == 5:
+                break
+        if len(heroes) == 5:
+            positions[position] = heroes
+    missing = [position for position in range(1, 6) if position not in positions]
+    if missing:
+        raise OpenDotaError("Главная Dota2ProTracker не вернула мету для позиций: " + ", ".join(map(str, missing)))
+    return {"patch": patch_match.group(1), "positions": positions}
+
+
+def show_meta(use_color: bool, selection: int | None = None) -> dict:
+    print(color("\n  Мета Dota2ProTracker · IMMORTAL · 7000+ MMR · последние 8 дней", "1;35", use_color))
+    if selection is None:
+        print("\n  Выберите позицию:")
+        print("    1 — керри   2 — мид   3 — оффлейн   4 — семи-саппорт   5 — полный саппорт")
+        print("    0 — все позиции")
+        while True:
+            try:
+                selection = int(input("\n  Введите номер (0–5): ").strip())
+            except ValueError:
+                print("  Введите цифру от 0 до 5.")
+                continue
+            if 0 <= selection <= 5:
+                break
+            print("  Номер должен быть от 0 до 5.")
+    elif not 0 <= selection <= 5:
+        raise OpenDotaError("Позиция должна быть от 0 до 5.")
 
     positions = list(range(1, 6)) if selection == 0 else [selection]
-    try:
-        print("\n  Загружаю недельную статистику Immortal из STRATZ…")
-        names = get_stratz_heroes()
-        hero_ids = list(names)
-        for position in positions:
-            stats = get_stratz_position_stats(position, hero_ids)
-            display_position(position, stats, names, use_color)
-        print("\n  Ранг Immortal — приближение к 7000+ MMR, не строгий фильтр по точному рейтингу.")
-    except OpenDotaError as error:
-        print(f"\n  STRATZ недоступен ({error}); показываю общую мету OpenDota.", file=sys.stderr)
-        print("  Запасной источник не фильтрует героев по позиции или MMR.")
-        try:
-            stats = get_json("heroStats")
-        except OpenDotaError as opendota_error:
-            raise OpenDotaError(f"STRATZ: {error} OpenDota: {opendota_error}") from opendota_error
-        names = get_hero_names()
-        ranked = []
-        for hero in stats:
-            games = int(hero.get("pub_pick") or 0)
-            wins = int(hero.get("pub_win") or 0)
-            if games >= 1000:
-                ranked.append((wins / games, games, int(hero["id"])))
-        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        rows = [[str(i), hero_name(hero_id, names), f"{rate * 100:.1f}%", f"{games:,}".replace(",", " ")]
-                for i, (rate, games, hero_id) in enumerate(ranked[:10], 1)]
-        print_table(["#", "Герой", "Винрейт", "Матчи"], rows, use_color)
+    print("\n  Загружаю главную страницу Dota2ProTracker…")
+    meta = get_d2pt_home_meta()
+    position_data = []
+    for position in positions:
+        heroes = meta["positions"][position]
+        print(color(f"\n  Топ-5 Dota2ProTracker · позиция {position}", "1;35", use_color))
+        rows = [[str(hero["rank"]), hero["name"], hero["tier"],
+                 f"{hero['rating']}/100" if hero["rating"] is not None else "—",
+                 f"{hero['winrate']:.1f}%", hero["games_display"]] for hero in heroes]
+        print_table(["#", "Герой", "Тир", "D2PT", "Винрейт", "Матчи"], rows, use_color,
+                    emphasis_columns={2, 3, 5})
+        position_data.append(heroes)
+    print(f"\n  Патч Dota 2: {meta['patch']} · первые 5 героев главной страницы D2PT")
+    rank_label, rank_icon = rank_info(8)
+    return {"type": "meta", "patch": meta["patch"], "positions": position_data,
+            "source": "Dota2ProTracker", "mmr": 7000, "rank": rank_label,
+            "rank_icon": rank_icon, "period_days": 8}
 
 
 def diagnose_apis(use_color: bool) -> bool:
     checks = [
         ("STRATZ", lambda: stratz_graphql("query { constants { heroes { id } } }")),
+        ("Dota2ProTracker · мета", get_d2pt_home_meta),
         ("OpenDota", lambda: get_json("health")),
         ("OpenDota · данные", lambda: get_json("heroes")),
         ("Steam · текущий патч", get_current_patch),
@@ -757,40 +823,43 @@ def print_shell_menu(use_color: bool) -> None:
     line("  opendota/shell", emphasis=True)
     line("  Dota 2 статистика в терминале")
     print("  ├" + "─" * width + "┤")
-    line("  m  ★ Мейн детектор · 5 героев", featured=True)
     line("  1  Профиль игрока и последние матчи")
     line("  2  Подробности матча")
     line("  3  Мета по позициям")
     line("  4  Настройка API токенов")
     line("  5  Проверка подключения к API")
+    line("  6  Desktop приложение")
+    line("  7  GUI в браузере")
     line("  0  Выход")
     print("  ╰" + "─" * width + "╯")
     print(f"  {stratz_status}")
+
+
+def clear_terminal() -> None:
+    """Clear the interactive terminal before showing the menu again."""
+    if not sys.stdout.isatty():
+        return
+    result = os.system("cls" if os.name == "nt" else "clear")
+    if result != 0:
+        print("\033[2J\033[H", end="", flush=True)
 
 
 def interactive_shell(use_color: bool) -> int:
     while True:
         print_shell_menu(use_color)
         try:
-            raw_choice = input("\n  Ваш выбор [m — мейн детектор]: ").strip()
-            if raw_choice.lower() == "m":
-                choice = -1
-            else:
-                try:
-                    choice = int(raw_choice)
-                except ValueError:
-                    print("  Выберите пункт 0–5 или нажмите m.")
-                    continue
-                if not 0 <= choice <= 5:
-                    print("  Выберите пункт 0–5 или нажмите m.")
-                    continue
+            try:
+                choice = int(input("\n  Ваш выбор: ").strip())
+            except ValueError:
+                print("  Выберите пункт от 0 до 7.")
+                continue
+            if not 0 <= choice <= 7:
+                print("  Выберите пункт от 0 до 7.")
+                continue
             if choice == 0:
                 print("\n  До встречи!\n")
                 return 0
-            if choice == -1:
-                account_id = input_number("  Steam account ID для мейн детектора: ", 1, 4_294_967_295)
-                show_main_detector(account_id, use_color)
-            elif choice == 1:
+            if choice == 1:
                 account_id = input_number("  Steam account ID: ", 1, 4_294_967_295)
                 limit = input_number("  Последних матчей [10]: ", 1, 20, default=10)
                 show_player(account_id, limit, use_color)
@@ -803,12 +872,133 @@ def interactive_shell(use_color: bool) -> int:
                 configure_tokens(use_color)
             elif choice == 5:
                 diagnose_apis(use_color)
+            elif choice == 6:
+                launch_gui()
+            elif choice == 7:
+                launch_gui(browser=True)
         except (KeyboardInterrupt, EOFError):
             print("\n\n  Выход из opendota/shell.\n")
             return 0
         except OpenDotaError as error:
             print(f"\n  Ошибка: {error}", file=sys.stderr)
         input("\n  Enter — вернуться в меню...")
+        clear_terminal()
+
+
+def launch_browser_gui(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
+    gui_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gui.html")
+
+    class GUIHandler(BaseHTTPRequestHandler):
+        def send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_json(self, status: int, payload: dict) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_bytes(status, "application/json; charset=utf-8", body)
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path.startswith("/assets/"):
+                assets_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+                relative_path = os.path.normpath(urllib.parse.unquote(parsed.path.removeprefix("/assets/")))
+                asset_path = os.path.abspath(os.path.join(assets_root, relative_path))
+                try:
+                    if os.path.commonpath((assets_root, asset_path)) != os.path.abspath(assets_root):
+                        raise OSError("Недопустимый путь")
+                    with open(asset_path, "rb") as asset:
+                        self.send_bytes(200, "image/png", asset.read())
+                except OSError:
+                    self.send_json(404, {"error": "Иконка не найдена"})
+                return
+            if parsed.path == "/":
+                try:
+                    with open(gui_path, "rb") as gui_file:
+                        self.send_bytes(200, "text/html; charset=utf-8", gui_file.read())
+                except OSError:
+                    self.send_json(500, {"error": "Не удалось прочитать gui.html"})
+                return
+            if parsed.path == "/api/status":
+                self.send_json(200, {"stratz": bool(os.getenv("STRATZ_API_TOKEN"))})
+                return
+            if parsed.path != "/api/run":
+                self.send_json(404, {"error": "Неизвестный адрес"})
+                return
+
+            params = urllib.parse.parse_qs(parsed.query)
+            tool_name = params.get("tool", [""])[0]
+            try:
+                output = io.StringIO()
+                details = None
+                with redirect_stdout(output):
+                    if tool_name == "player":
+                        account_id = int(params.get("account_id", [""])[0])
+                        if not 1 <= account_id <= 4_294_967_295:
+                            raise ValueError("account_id должен быть числом от 1 до 4294967295")
+                        limit = int(params.get("limit", ["10"])[0])
+                        if not 1 <= limit <= 20:
+                            raise ValueError("Количество матчей должно быть от 1 до 20")
+                        details = show_player(account_id, limit, False)
+                    elif tool_name == "match":
+                        match_id = int(params.get("match_id", [""])[0])
+                        if match_id <= 0:
+                            raise ValueError("Введите корректный Match ID")
+                        details = show_match(match_id, False)
+                    elif tool_name == "meta":
+                        position = int(params.get("position", ["0"])[0])
+                        details = show_meta(False, selection=position)
+                    elif tool_name == "doctor":
+                        ok = diagnose_apis(False)
+                        self.send_json(200, {"ok": ok, "output": output.getvalue()})
+                        return
+                    else:
+                        raise ValueError("Неизвестная команда")
+                self.send_json(200, {"ok": True, "output": output.getvalue(), "details": details})
+            except ValueError as error:
+                self.send_json(400, {"ok": False, "error": str(error)})
+            except OpenDotaError as error:
+                self.send_json(502, {"ok": False, "error": str(error)})
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+        def log_message(self, _format: str, *_args) -> None:
+            pass
+
+    try:
+        server = ThreadingHTTPServer((host, port), GUIHandler)
+    except OSError as error:
+        raise OpenDotaError(f"Не удалось запустить GUI на {host}:{port}: {error}") from error
+
+    browser_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    url = f"http://{browser_host}:{port}/"
+    print(f"\n  GUI запущен: {url}")
+    print("  Чтобы остановить сервер, нажмите Ctrl+C в терминале.")
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        print(f"  Для другого устройства в этой сети откройте http://IP_ЭТОГО_КОМПЬЮТЕРА:{port}/")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n  GUI остановлен.")
+    finally:
+        server.server_close()
+
+
+def launch_gui(browser: bool = False, host: str = "127.0.0.1", port: int = 8765,
+               open_browser: bool = True) -> None:
+    if browser:
+        launch_browser_gui(host=host, port=port, open_browser=open_browser)
+        return
+    try:
+        import desktop_gui
+    except ImportError as error:
+        raise OpenDotaError("Для desktop GUI нужен Tkinter. Запустите python3 opendota.py gui --browser.") from error
+    desktop_gui.run()
 
 
 def main() -> int:
@@ -820,13 +1010,16 @@ def main() -> int:
     player_parser = subparsers.add_parser("player", help="профиль и последние матчи игрока")
     player_parser.add_argument("account_id", type=int, help="Steam account_id (32-битный, не SteamID64)")
     player_parser.add_argument("--limit", type=int, default=10, help="количество матчей (1–20, по умолчанию 10)")
-    main_parser = subparsers.add_parser("mains", aliases=["m"], help="мейн детектор: пять главных героев игрока")
-    main_parser.add_argument("account_id", type=int, help="Steam account_id игрока")
     match_parser = subparsers.add_parser("match", help="таблица игроков и счёт матча")
     match_parser.add_argument("match_id", type=int)
-    subparsers.add_parser("meta", help="выбор позиции и топ героев по винрейту")
+    subparsers.add_parser("meta", help="мета с главной Dota2ProTracker по позициям")
     subparsers.add_parser("setup", help="настроить API токены")
     subparsers.add_parser("doctor", help="проверить STRATZ, OpenDota и Steam")
+    gui_parser = subparsers.add_parser("gui", help="запустить desktop приложение")
+    gui_parser.add_argument("--browser", action="store_true", help="открыть GUI в браузере вместо desktop окна")
+    gui_parser.add_argument("--host", default="127.0.0.1", help="адрес сервера; для локальной сети используйте 0.0.0.0")
+    gui_parser.add_argument("--port", type=int, default=8765, help="порт локального GUI")
+    gui_parser.add_argument("--no-browser", action="store_true", help="не открывать браузер автоматически")
     parser.add_argument("--no-color", action="store_true", help="отключить цвета")
     args = parser.parse_args()
     if args.command == "player" and not 1 <= args.limit <= 20:
@@ -839,10 +1032,12 @@ def main() -> int:
             configure_tokens(use_color)
         elif args.command == "doctor":
             return 0 if diagnose_apis(use_color) else 1
+        elif args.command == "gui":
+            if not 1 <= args.port <= 65535:
+                parser.error("--port должен быть от 1 до 65535")
+            launch_gui(browser=args.browser, host=args.host, port=args.port, open_browser=not args.no_browser)
         elif args.command == "player":
             show_player(args.account_id, args.limit, use_color)
-        elif args.command in ("mains", "m"):
-            show_main_detector(args.account_id, use_color)
         elif args.command == "meta":
             show_meta(use_color)
         else:

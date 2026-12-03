@@ -1,34 +1,48 @@
 # opendota/shell
 
-Терминальный просмотр статистики Dota 2. Требуется Python 3; зависимости не нужны.
+Статистика Dota 2 в терминале, desktop приложении и браузере. Нужен Python 3; для desktop — Tkinter. Зависимостей pip нет.
 
-## Запуск
+Чтобы запускать `opendotashell` из любого каталога на Linux/macOS, выполните `./install.sh` в папке проекта. Если `~/.local/bin` отсутствует в `PATH`, добавьте его.
 
-```bash
-python3 opendota.py
-```
+## Установка и запуск
 
-Откроется меню. Нажмите `m`, чтобы запустить «Мейн детектор»: он показывает пять героев игрока по числу матчей и винрейт.
+1. Скачайте проект и откройте терминал в его папке.
+2. Настройте STRATZ токен:
 
-```bash
-python3 opendota.py setup
-```
+   ```bash
+   python3 opendota.py setup
+   ```
+
+3. Запустите меню:
+
+   ```bash
+   python3 opendota.py
+   ```
+
+4. Выберите `6` для desktop приложения или `7` для браузера. Прямой запуск:
+
+   ```bash
+   python3 opendota.py gui           # desktop
+   python3 opendota.py gui --browser # браузер
+   ```
+
+Для браузера на телефоне в той же сети запустите `python3 opendota.py gui --browser --host 0.0.0.0`, затем откройте `http://IP-компьютера:8765`.
 
 ## Команды
 
 ```bash
-python3 opendota.py player <account_id> [--limit 5]
-python3 opendota.py mains <account_id>
-python3 opendota.py m <account_id>
+python3 opendota.py player <account_id> [--limit 10]
 python3 opendota.py match <match_id>
 python3 opendota.py meta
 python3 opendota.py doctor
 ```
 
-`account_id` — 32-битный Steam ID.
+Мета берётся с главной Dota2ProTracker: топ-5 по позициям с D2PT Rating и винрейтом, 7000+ MMR, последние 8 дней. `account_id` — 32-битный Steam account ID. Иконки героев и рангов лежат в `assets/`.
 
-## API
+## STRATZ API токен
 
-Основной источник — [STRATZ](https://stratz.com/api). Добавьте токен через меню или в `.env` по образцу `.env.example`. `player` и `match` переключаются на OpenDota при ошибке STRATZ; `meta` использует общую статистику OpenDota как запасной вариант.
+1. Откройте [stratz.com/api](https://stratz.com/api) и войдите через Steam.
+2. В разделе **My Tokens** скопируйте API token.
+3. В папке проекта выполните `python3 opendota.py setup` и выберите `1`. Либо откройте меню приложения и выберите `4` → `1`.
 
-Мета берёт текущий патч из объявлений Steam и показывает недельный винрейт STRATZ по позициям. Фильтр Immortal — приближение к 7000+ MMR; минимум 100 игр на героя.
+Токен проверяется и сохраняется в локальный `.env` рядом с `opendota.py`.
