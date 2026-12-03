@@ -37,7 +37,8 @@ python3 opendota.py meta
 python3 opendota.py doctor
 ```
 
-Мета берётся с главной Dota2ProTracker: топ-5 по позициям с D2PT Rating и винрейтом, 7000+ MMR, последние 8 дней. `account_id` — 32-битный Steam account ID. Иконки героев и рангов лежат в `assets/`.
+Мета берётся из Dota2ProTracker: пять героев на позицию, 7000+ MMR, последние 8 дней. 
+`account_id` — 32-битный Steam account ID. Иконки героев и рангов лежат в `assets/`.
 
 ## STRATZ API токен
 
