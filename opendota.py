@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""opendota/shell: a dependency-free Dota 2 statistics terminal client."""
+# #!/usr/bin/env python3
 
 from __future__ import annotations
 
