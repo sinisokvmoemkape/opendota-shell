@@ -64,6 +64,8 @@ class DesktopApp:
     def _on_canvas_configure(self, event) -> None:
         self.canvas.itemconfigure(self.window, width=event.width)
         self._refresh_wraplengths()
+        # Принудительно обновить display всех виджетов при изменении размера окна
+        self.root.update_idletasks()
         columns = max(1, min(4, (event.width - 72) // 200))
         if columns != self.history_columns and hasattr(self, "history_frame"):
             self._draw_history()
@@ -80,6 +82,15 @@ class DesktopApp:
                 pass
         self.responsive_wraps = active
 
+        # Принудительное обновление отображения кнопок и карточек
+        for card, label in self.choice_buttons.values():
+            try:
+                if card.winfo_exists():
+                    label.update_idletasks()
+                    card.update_idletasks()
+            except tk.TclError:
+                pass
+
     def _wrapped_label(self, parent: tk.Widget, text: str, *, right_padding: int = 90, **kwargs) -> tk.Label:
         label = tk.Label(parent, text=text,
                          wraplength=max(120, self.canvas.winfo_width() - right_padding), **kwargs)
@@ -91,6 +102,15 @@ class DesktopApp:
         style.theme_use("clam")
         style.configure("Vertical.TScrollbar", background="#222", troughcolor=BG, bordercolor=BG,
                         arrowcolor="#777", gripcount=0)
+
+    def _submit_hover(self, enter: bool) -> None:
+        """Hover effect для submit кнопки."""
+        if enter:
+            self.submit.configure(bg="#252525", highlightbackground="#555")
+            self.submit_label.configure(bg="#252525", fg="#ffffff")
+        else:
+            self.submit.configure(bg="#1a1a1a", highlightbackground="#333")
+            self.submit_label.configure(bg="#1a1a1a", fg=FG)
 
     def _build(self) -> None:
         head = tk.Frame(self.root, bg=BG, padx=34, pady=20)
@@ -131,12 +151,14 @@ class DesktopApp:
             card = tk.Frame(choices, bg=PANEL, highlightthickness=1, highlightbackground=LINE,
                             padx=14, pady=13, cursor="hand2")
             card.pack(side="left", fill="both", expand=True, padx=(0, 8))
-            tk.Label(card, text=f"{len(self.choice_buttons)+1:02d}", bg=PANEL, fg=MUTED,
-                     font=("TkDefaultFont", 8)).pack(anchor="w")
+            num_label = tk.Label(card, text=f"{len(self.choice_buttons)+1:02d}", bg=PANEL, fg=MUTED,
+                     font=("TkDefaultFont", 8))
+            num_label.pack(anchor="w")
             label = tk.Label(card, text=title, bg=PANEL, fg=FG,
-                             font=("TkDefaultFont", 10, "bold"), wraplength=130, justify="left")
-            label.pack(anchor="w", pady=(16, 0))
-            for widget in (card, *card.winfo_children()):
+                             font=("TkDefaultFont", 10, "bold"),
+                             wraplength=180, justify="left", anchor="w")
+            label.pack(anchor="w", pady=(16, 0), fill="x")
+            for widget in (card, num_label, label):
                 widget.bind("<Button-1>", lambda _e, tool=key: self.select_tool(tool))
             self.choice_buttons[key] = (card, label)
 
@@ -157,10 +179,20 @@ class DesktopApp:
         self.fields = tk.Frame(self.form, bg=PANEL)
         self.fields.pack(fill="x")
         self.entry_vars: dict[str, tk.StringVar] = {}
-        self.submit = tk.Button(self.form, text="Загрузить данные", command=self.submit_query,
-                                bg=FG, fg=BG, activebackground="#d0d0d0", activeforeground=BG,
-                                relief="flat", padx=18, pady=9, cursor="hand2")
+
+        # Кнопка Submit — минималистичная
+        self.submit = tk.Frame(self.form, bg="#1a1a1a", cursor="hand2",
+                              highlightthickness=1, highlightbackground="#333")
         self.submit.pack(anchor="e", pady=(12, 0))
+        self.submit_label = tk.Label(self.submit, text="Загрузить данные", bg="#1a1a1a", fg=FG,
+                                     font=("TkDefaultFont", 10, "bold"), padx=18, pady=9)
+        self.submit_label.pack()
+        self.submit.bind("<Button-1>", lambda _: self.submit_query())
+        self.submit_label.bind("<Button-1>", lambda _: self.submit_query())
+        self.submit.bind("<Enter>", lambda _: self._submit_hover(True))
+        self.submit.bind("<Leave>", lambda _: self._submit_hover(False))
+        self.submit_label.bind("<Enter>", lambda _: self._submit_hover(True))
+        self.submit_label.bind("<Leave>", lambda _: self._submit_hover(False))
 
         self.result = tk.Frame(self.body, bg=BG)
 
@@ -169,7 +201,6 @@ class DesktopApp:
             tool = "player"
         self.active_tool = tool
         self.request_id += 1
-        self.submit.configure(state="normal")
         self._clear_result()
         self.result.pack_forget()
         for key, (card, _label) in self.choice_buttons.items():
@@ -185,15 +216,16 @@ class DesktopApp:
             self._entry(key, "Match ID" if tool == "match" else "Steam account ID",
                         "Введите идентификатор")
             if tool == "player":
-                self._choice("limit", "Матчей", [(str(n), str(n)) for n in (5, 10, 15, 20)], "10")
+                # Фиксированно 20 матчей
+                self.entry_vars["limit"] = tk.StringVar(value="20")
         elif tool == "meta":
             self._choice("position", "Позиция", [("0", "Все позиции"), ("1", "1 · Керри"),
                 ("2", "2 · Мид"), ("3", "3 · Оффлейн"), ("4", "4 · Семи-саппорт"),
                 ("5", "5 · Хард-саппорт")], "0")
         else:
-            self.submit.configure(text="Проверить API")
+            self.submit_label.configure(text="Проверить API")
         if tool != "doctor":
-            self.submit.configure(text="Загрузить данные")
+            self.submit_label.configure(text="Загрузить данные")
         self._animate_form()
         if tool == "doctor":
             self.submit_query()
@@ -254,7 +286,7 @@ class DesktopApp:
             if not params.get(key, "").isdigit():
                 self._render_error("Введите числовой идентификатор.")
                 return
-        self.submit.configure(state="disabled", text="Загружаю…")
+        self.submit_label.configure(text="Загружаю…")
         self._record_history(tool, params)
         self.result.pack(fill="x", pady=(25, 18))
         self._render_loading()
@@ -302,7 +334,7 @@ class DesktopApp:
             self.root.after(100, self._poll_queue)
             return
         if request_id == self.request_id:
-            self.submit.configure(state="normal", text="Проверить API" if tool == "doctor" else "Загрузить данные")
+            self.submit_label.configure(text="Проверить API" if tool == "doctor" else "Загрузить данные")
         if request_id == self.request_id and tool == self.active_tool:
             self.result.pack(fill="x", pady=(25, 18))
             if error:
@@ -632,19 +664,28 @@ class DesktopApp:
         canvas_width = max(300, self.canvas.winfo_width())
         card_inner = max(76, (canvas_width - 68) // 5 - 28)
         icon_width = min(88, card_inner)
-        self._icon(card, hero.get("icon", ""), (icon_width, max(38, int(icon_width * .59)))).pack(anchor="w")
-        self._wrapped_label(card, hero.get("name", "Герой"),
-                            right_padding=canvas_width - card_inner, bg=PANEL, fg=FG,
-                            font=("TkDefaultFont", 9, "bold"), justify="left").pack(
-                                anchor="w", fill="x", pady=(5, 1))
+
+        # Иконка героя сверху (центрированная)
+        icon = self._icon(card, hero.get("icon", ""), (icon_width, max(38, int(icon_width * .59))))
+        icon.pack(anchor="n", pady=(0, 8))
+
+        # Имя героя сразу под иконкой (центрированное)
+        tk.Label(card, text=hero.get("name", "Герой"), bg=PANEL, fg=FG,
+                font=("TkDefaultFont", 10, "bold")).pack(anchor="n")
+
+        # Винрейт (крупный, центрированный)
         rate = float(hero.get("winrate") or 0)
         tk.Label(card, text=f"{rate:.1f}%", bg=PANEL, fg=RED if rate > 52 else FG,
-                 font=("TkDefaultFont", 13, "bold")).pack(anchor="w")
-        tk.Label(card, text=f"{hero.get('games', 0)} игр", bg=PANEL, fg=MUTED,
-                 font=("TkDefaultFont", 8)).pack(anchor="w")
+                 font=("TkDefaultFont", 15, "bold")).pack(anchor="n", pady=(4, 2))
+
+        # Количество игр (центрированное)
+        tk.Label(card, text=f"Матчи · {hero.get('games', 0)}", bg=PANEL, fg=MUTED,
+                 font=("TkDefaultFont", 8)).pack(anchor="n")
+
+        # Предупреждение если опасен (центрированное)
         if rate > 52:
             tk.Label(card, text="⚠ ОПАСЕН", bg=PANEL, fg=RED,
-                     font=("TkDefaultFont", 8, "bold")).pack(anchor="w", pady=(3, 0))
+                     font=("TkDefaultFont", 8, "bold")).pack(anchor="n", pady=(3, 0))
 
     def _stagger(self, items, render, delay: int = 55) -> None:
         generation = self.request_id
@@ -663,18 +704,35 @@ class DesktopApp:
         card = tk.Frame(self.result, bg=PANEL, padx=12, pady=9,
                         highlightthickness=1, highlightbackground=LINE)
         card.pack(fill="x", pady=4)
+
+        # Цветная полоса слева
         tk.Frame(card, bg=GREEN if won else RED, width=3).pack(side="left", fill="y", padx=(0, 12))
+
+        # Иконка героя
         self._icon(card, match.get("icon", "")).pack(side="left", padx=(0, 12))
+
+        # Имя героя и режим/дата
         name = tk.Frame(card, bg=PANEL)
         name.pack(side="left", fill="x", expand=True)
-        self._wrapped_label(name, match.get("hero", "Герой"), right_padding=420, bg=PANEL, fg=FG,
-                            font=("TkDefaultFont", 11, "bold"), justify="left").pack(anchor="w", fill="x")
-        self._wrapped_label(name, match.get("mode", "Режим"), right_padding=420, bg=PANEL,
-                            fg=MUTED, justify="left").pack(anchor="w", fill="x")
-        tk.Label(card, text=f"{match.get('kda')}   ·   {match.get('duration')}\n{match.get('date')}",
-                 bg=PANEL, fg=FG, justify="right").pack(side="right", padx=12)
+
+        # Первая строка: Hero name (жирный, крупнее)
+        self._wrapped_label(name, match.get("hero", "Герой"),
+                           right_padding=420, bg=PANEL, fg=FG,
+                           font=("TkDefaultFont", 11, "bold"), justify="left").pack(anchor="w", fill="x")
+
+        # Вторая строка: Mode · Date · Duration (серый, мельче)
+        meta_text = f"{match.get('mode', 'Режим')} · {match.get('date', '')} · {match.get('duration', '—')}"
+        self._wrapped_label(name, meta_text,
+                           right_padding=420, bg=PANEL, fg=MUTED,
+                           font=("TkDefaultFont", 9), justify="left").pack(anchor="w", fill="x", pady=(2, 0))
+
+        # Справа: K/D/A
+        tk.Label(card, text=match.get('kda', '—'), bg=PANEL, fg=FG,
+                font=("TkDefaultFont", 13, "bold"), justify="right").pack(side="right", padx=(10, 0))
+
+        # Результат матча
         tk.Label(card, text="ПОБЕДА" if won else "ПОРАЖЕНИЕ", bg=PANEL,
-                 fg=GREEN if won else RED, font=("TkDefaultFont", 9, "bold")).pack(side="right", padx=8)
+                 fg=GREEN if won else RED, font=("TkDefaultFont", 8, "bold")).pack(side="right", padx=(12, 8))
 
     def _player_row(self, player: dict, winner: str, parent: tk.Widget | None = None) -> None:
         parent = parent or self.result
@@ -683,19 +741,49 @@ class DesktopApp:
         card = tk.Frame(parent, bg=PANEL, padx=11, pady=8,
                         highlightthickness=1, highlightbackground=LINE)
         card.pack(fill="x", pady=3)
-        self._icon(card, player.get("icon", ""), (76, 44)).pack(side="left", padx=(0, 10))
+
+        # Иконка героя слева
+        self._icon(card, player.get("icon", ""), (76, 44)).pack(side="left", padx=(0, 12))
+
+        # Контент справа от иконки
         identity = tk.Frame(card, bg=PANEL)
         identity.pack(side="left", fill="x", expand=True)
+
+        # Первая строка: Hero · Player name (жирный, крупнее)
         identity_head = tk.Frame(identity, bg=PANEL)
         identity_head.pack(fill="x")
-        self._wrapped_label(identity_head, f"{player.get('hero')}  ·  {player.get('name')}",
-                            right_padding=620, bg=PANEL, fg=FG, justify="left").pack(
+        hero_and_player = f"{player.get('hero')}  ·  {player.get('name')}"
+        self._wrapped_label(identity_head, hero_and_player,
+                            right_padding=620, bg=PANEL, fg=FG,
+                            font=("TkDefaultFont", 11, "bold"), justify="left").pack(
                                 side="left", fill="x", expand=True)
         self._rank_badge(identity_head, player.get("rank_icon", ""), 28).pack(side="right", padx=6)
+
+        # Account ID и кнопка профиля
+        account_id = player.get("account_id")
+        identity_bottom = tk.Frame(identity, bg=PANEL)
+        identity_bottom.pack(fill="x")
+        if account_id:
+            tk.Label(identity_bottom, text=f"ID {account_id}  ·  ", bg=PANEL, fg=MUTED,
+                     font=("TkDefaultFont", 8)).pack(side="left")
+            profile_btn = tk.Label(identity_bottom, text="ОТКРЫТЬ ПРОФИЛЬ", bg=PANEL, fg="#64d58a",
+                                   font=("TkDefaultFont", 8, "bold"), cursor="hand2")
+            profile_btn.pack(side="left")
+            profile_btn.bind("<Button-1>", lambda e, aid=account_id: self._view_player_profile(aid))
+            profile_btn.bind("<Enter>", lambda e: profile_btn.configure(fg="#7effa3"))
+            profile_btn.bind("<Leave>", lambda e: profile_btn.configure(fg="#64d58a"))
+            tk.Label(identity_bottom, text="  ·  ", bg=PANEL, fg=MUTED,
+                     font=("TkDefaultFont", 8)).pack(side="left")
+
+        # Вторая строка: Team Pos · Rank (серый, мельче)
+        team_and_rank = f"{player.get('team')}  {player.get('position', '')} · {player.get('rank', 'Unranked')}"
         self._wrapped_label(
-            identity, f"{player.get('team')}  {player.get('position', '')} · {player.get('rank', 'Unranked')}",
-            right_padding=620, bg=PANEL, fg=MUTED, justify="left",
-        ).pack(anchor="w", fill="x")
+            identity_bottom, team_and_rank,
+            right_padding=620, bg=PANEL, fg=MUTED,
+            font=("TkDefaultFont", 9), justify="left",
+        ).pack(side="left", fill="x")
+
+        # Справа: статистика (K/D/A, GPM, XPM)
         stats = tk.Frame(card, bg=PANEL)
         stats.pack(side="right", padx=12)
         kda = tk.Frame(stats, bg=PANEL)
@@ -713,6 +801,15 @@ class DesktopApp:
                      font=("TkDefaultFont", 12, "bold")).pack(anchor="e")
         tk.Label(card, text="ПОБЕДА" if won else "ПОРАЖЕНИЕ", bg=PANEL,
                  fg=GREEN if won else RED, font=("TkDefaultFont", 8, "bold")).pack(side="right")
+
+    def _view_player_profile(self, account_id: int) -> None:
+        """Показать профиль игрока по клику на ID в match view."""
+        self.select_tool("player")
+        # Программно установить account_id в поле ввода
+        if "account_id" in self.entry_vars:
+            self.entry_vars["account_id"].set(str(account_id))
+        # Запустить запрос
+        self.root.after(100, self.submit_query)
 
     def _hero_stat_row(self, rank: int, hero: dict) -> None:
         card = tk.Frame(self.result, bg=PANEL, padx=11, pady=8,

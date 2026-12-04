@@ -9,6 +9,7 @@ import getpass
 import json
 import os
 import re
+import ssl
 import sys
 import tempfile
 import urllib.error
@@ -18,6 +19,12 @@ import webbrowser
 from contextlib import redirect_stdout
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import certifi
+    SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+except ImportError:
+    SSL_CONTEXT = None
 
 API_BASE = "https://api.opendota.com/api"
 STRATZ_API = "https://api.stratz.com/graphql"
@@ -124,7 +131,7 @@ def get_json(path: str, params: dict[str, str] | None = None):
         headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
+        with urllib.request.urlopen(request, timeout=20, context=SSL_CONTEXT) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         if error.code == 404:
@@ -377,6 +384,7 @@ def show_match_opendota(match_id: int, use_color: bool) -> dict:
             "score": f"{match.get('radiant_score', '—')} : {match.get('dire_score', '—')}",
             "players": [{"team": "Radiant" if p.get("player_slot", 0) < 128 else "Dire",
                 "name": p.get("personaname") or (f"Игрок {p['account_id']}" if p.get("account_id") else "Аноним"),
+                "account_id": p.get("account_id"),
                 "rank": rank_info(p.get("rank_tier"))[0], "rank_icon": rank_info(p.get("rank_tier"))[1],
                 "position": "—", "hero": hero_name(p.get("hero_id"), names), "heroId": p.get("hero_id"),
                 "icon": hero_icon_path(int(p.get("hero_id") or 0)),
@@ -399,7 +407,7 @@ def get_current_patch() -> tuple[str, str]:
         headers={"User-Agent": "opendota/shell"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with urllib.request.urlopen(request, timeout=15, context=SSL_CONTEXT) as response:
             data = json.load(response)
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as error:
         raise OpenDotaError("Не удалось получить актуальный патч из объявлений Steam.") from error
@@ -438,7 +446,7 @@ def stratz_graphql(query: str, variables: dict | None = None) -> dict:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=30, context=SSL_CONTEXT) as response:
             result = json.load(response)
     except urllib.error.HTTPError as error:
         if error.code == 401:
@@ -596,6 +604,7 @@ def show_match_stratz(match_id: int, use_color: bool) -> dict:
         "score": f"{score(match.get('radiantKills'))} : {score(match.get('direKills'))}",
         "players": [{"team": "Radiant" if int(p.get("playerSlot") or 0) < 128 else "Dire",
             "name": (p.get("steamAccount") or {}).get("name") or "Аноним",
+            "account_id": (p.get("steamAccount") or {}).get("id"),
             "rank": rank_info((p.get("steamAccount") or {}).get("seasonRank"))[0],
             "rank_icon": rank_info((p.get("steamAccount") or {}).get("seasonRank"))[1],
             "position": str(p.get("position") or "").replace("POSITION_", "Pos ") or "—",
@@ -627,7 +636,7 @@ def get_d2pt_home_meta() -> dict:
                  "Accept": "text/html", "Cache-Control": "no-cache"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=25) as response:
+        with urllib.request.urlopen(request, timeout=25, context=SSL_CONTEXT) as response:
             page = response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as error:
         raise OpenDotaError(f"Dota2ProTracker вернул HTTP {error.code}.") from error
@@ -860,8 +869,7 @@ def interactive_shell(use_color: bool) -> int:
                 return 0
             if choice == 1:
                 account_id = input_number("  Steam account ID: ", 1, 4_294_967_295)
-                limit = input_number("  Последних матчей [10]: ", 1, 20, default=10)
-                show_player(account_id, limit, use_color)
+                show_player(account_id, 20, use_color)
             elif choice == 2:
                 match_id = input_number("  Match ID: ", 1, 9_999_999_999)
                 show_match(match_id, use_color)
@@ -1008,7 +1016,7 @@ def main() -> int:
     subparsers = parser.add_subparsers(dest="command")
     player_parser = subparsers.add_parser("player", help="профиль и последние матчи игрока")
     player_parser.add_argument("account_id", type=int, help="Steam account_id (32-битный, не SteamID64)")
-    player_parser.add_argument("--limit", type=int, default=10, help="количество матчей (1–20, по умолчанию 10)")
+    player_parser.add_argument("--limit", type=int, default=20, help="количество матчей (1–20, по умолчанию 20)")
     match_parser = subparsers.add_parser("match", help="таблица игроков и счёт матча")
     match_parser.add_argument("match_id", type=int)
     subparsers.add_parser("meta", help="мета с главной Dota2ProTracker по позициям")

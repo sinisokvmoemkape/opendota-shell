@@ -8,3 +8,5 @@ AppDir/
 release/
 .venv/
 *.spec
+
+build.fish
